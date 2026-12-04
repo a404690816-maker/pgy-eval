@@ -1875,7 +1875,7 @@ function readRealFile(f){
       if(row.student && !studs.has(row.student)){ plan.push({act:'錯誤',row,why:`找不到學員「${row.student}」`}); return; }
       const cur=idx.get(key(row));
       if(!cur){ plan.push({act:'新增',row,why:row.d?`授課日期 ${row.d}`:'尚無授課日期（待排課）'}); return; }
-      const diffs=[]; if((cur.d||'')!==(row.d||'')) diffs.push(`日期 ${cur.d||'未排定'} → ${row.d||'未排定'}`); if(row.teacher&&cur.teacher!==row.teacher) diffs.push(`教師 ${cur.teacher||'—'} → ${row.teacher}`); if(row.place&&cur.place!==row.place) diffs.push(`地點 ${cur.place||'—'} → ${row.place}`);
+      const diffs=[]; if((cur.d||'')!==(row.d||'')) diffs.push(`日期 ${cur.d||'未排定'} → ${row.d||'未排定'}`); if(row.teacher&&cur.teacher!==row.teacher) diffs.push(`教師 ${cur.teacher||'—'} → ${row.teacher}`); if(row.place&&cur.place!==row.place) diffs.push(`地點 ${cur.place||'—'} → ${row.place}`); if(row.planned&&String(cur.planned||'')!==row.planned) diffs.push(`預訂執行 ${cur.planned||'—'} → ${row.planned}`); if(row.notify&&(cur.notify||'發送')!==row.notify) diffs.push(`問卷通知 ${cur.notify||'發送'} → ${row.notify}`);
       if(!diffs.length){ plan.push({act:'不變',row,cur}); return; }
       plan.push({act:cur.manual?'衝突':'更新',row,cur,why:(cur.manual?'網站曾手動修改；':'')+diffs.join('；')});
     });
@@ -1888,7 +1888,7 @@ function commitRealImport(){
   RIMP.plan.forEach(x=>{
     const st=d=> d ? (parseDT(d,'09:00')<TODAY?'已授課':'已排定') : '待排課';
     if(x.act==='新增'){ RC.push({...x.row,id:'R-'+String(RC.length+1).padStart(3,'0'),status:st(x.row.d),versions:[{at,who:'匯入 '+RIMP.file,date:x.row.d,time:'',note:'新增'}]}); n.新增++; }
-    if(x.act==='更新' || (x.act==='衝突' && x.keep===false)){ const c=x.cur; Object.assign(c,{d:x.row.d,teacher:x.row.teacher||c.teacher,place:x.row.place||c.place}); c.status=st(c.d); c.manual=false; c.versions.push({at,who:'匯入 '+RIMP.file,date:c.d,time:'',note:x.why}); n[x.act]++; }
+    if(x.act==='更新' || (x.act==='衝突' && x.keep===false)){ const c=x.cur; Object.assign(c,{d:x.row.d,teacher:x.row.teacher||c.teacher,place:x.row.place||c.place,planned:x.row.planned||c.planned,notify:x.row.notify||c.notify}); c.status=st(c.d); c.manual=false; c.versions.push({at,who:'匯入 '+RIMP.file,date:c.d,time:'',note:x.why}); n[x.act]++; }
   });
   STATE.audit.unshift({at,who:ROLES[STATE.role].person.name,act:'Excel 課表匯入',detail:`${RIMP.file}：新增 ${n.新增}、更新 ${n.更新}、衝突改用檔案 ${n.衝突}；錯誤 ${RIMP.plan.filter(x=>x.act==='錯誤').length} 列未寫入`});
   closeModal(); render(); toast('已寫入並保留匯入紀錄');
