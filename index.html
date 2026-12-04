@@ -3475,12 +3475,19 @@ function headFor(me, hload){
   if(hr && hr !== '—') return hr.startsWith('a40469') ? '洪利鳳' : hr;
   const sup = ROSTER().find(p => p.sup && p.g360 === me.g360 && p.n !== me.n); return sup ? sup.n : '洪利鳳';
 }
-function autoPick(teacher, load, hload){
-  const me = P(teacher); const head = headFor(me, hload);
+function autoPick(teacher, load, hload, prev){
+  /* prev：同一位教師、同一階段已分配給其他學員的評核者；同儕、晉階盡量換人（同組人數不足才沿用），主管沿用 */
+  const me = P(teacher); const head = prev && prev.length ? prev[0].head : headFor(me, hload);
+  const used = new Set((prev || []).flatMap(a => [a.peer, a.promo]));
   const pool = ROSTER().filter(p => p.role === '教師' && p.g360 === me.g360 && p.n !== me.n && !p.sup && canRate(p) && p.n !== head).map(p => p.n);
-  const peer = least(pool, load);
+  const fresh = L => { const f = L.filter(n => !used.has(n)); return f.length ? f : L; };
   const extra = me.g360 === '教學品保組' && typeof PROMO_EXTRA !== 'undefined' ? PROMO_EXTRA : [];
-  const promo = least(pool.filter(n => P(n).promo).concat(extra).filter(n => n !== peer && n !== head && n !== me.n), load);
+  const promoAll = () => pool.filter(n => P(n).promo).concat(extra).filter(n => n !== head && n !== me.n);
+  /* 先保留一位晉階人選，避免同儕把唯一可用的晉階者用掉 */
+  const promoFresh = promoAll().filter(n => !used.has(n));
+  const peerCands = fresh(pool).filter(n => !(promoFresh.length === 1 && n === promoFresh[0]));
+  const peer = least(peerCands.length ? peerCands : fresh(pool), load);
+  const promo = least(fresh(promoAll().filter(n => n !== peer)), load);
   return { peer, promo, head };
 }
 
@@ -3497,9 +3504,10 @@ function buildPlan(){
   });
   const load = {}, hload = {};
   Object.values(g360).sort((a,b) => a.stage.localeCompare(b.stage,'zh-Hant') || a.t.localeCompare(b.t,'zh-Hant')).forEach(g => {
-    const k = g.stage + '｜' + g.t; if(!BT.assign[k]) BT.assign[k] = autoPick(g.t, load, hload);
-    const A = BT.assign[k], me = P(g.t), type = g.holistic ? 'holistic' : 'general';
-    [...g.students].forEach(s => {
+    const me = P(g.t), type = g.holistic ? 'holistic' : 'general', prev = [];
+    [...g.students].sort((a,b) => a.localeCompare(b,'zh-Hant')).forEach(s => {
+      const k = g.stage + '｜' + g.t + '｜' + s; if(!BT.assign[k]) BT.assign[k] = autoPick(g.t, load, hload, prev);
+      const A = BT.assign[k]; prev.push(A);
       const base = { survey:'t360', target:g.t, target_dept:me.g360, eval_group:me.g360, period:`${g.stage}（學員：${s}）`, teacher_name:'', course_type:type, students:s, stage:g.stage, course:'' };
       [['學員', s], ['同儕', A.peer], ['晉階醫檢師', A.promo], ['主管', A.head]].forEach(([role, n]) => { const p = P(n); rows.push({ ...base, rater_role:role, pid:p ? p.pid : '', rater:n || '' }); });
     });
@@ -3536,9 +3544,9 @@ window.__batchCard = function(){
       const opts = (cur, me) => { const L = ROSTER().filter(p => canRate(p) && p.n !== me).sort((a,b) => (a.g360 === P(me).g360 ? 0 : 1) - (b.g360 === P(me).g360 ? 0 : 1) || a.n.localeCompare(b.n,'zh-Hant'));
         return `<option value="">待指定</option>` + L.map(p => `<option ${p.n === cur ? 'selected' : ''}>${E(p.n)}</option>`).join('') + (cur && !L.some(p => p.n === cur) ? `<option selected>${E(cur)}</option>` : ''); };
       body += `<h4 style="margin:14px 0 6px">教師 360 評核者（依 115 年度規則自動分配，可改）</h4><div class="table-wrap"><table><thead><tr><th>課程階段</th><th>受評教師</th><th>學員</th><th>同儕</th><th>晉階醫檢師</th><th>主管</th></tr></thead><tbody>${
-        P0.groups.map(g => { const k = g.stage + '｜' + g.t, A = BT.assign[k];
+        P0.groups.flatMap(g => [...g.students].sort((a,b) => a.localeCompare(b,'zh-Hant')).map(s => { const k = g.stage + '｜' + g.t + '｜' + s, A = BT.assign[k];
           const sel = f => `<select onchange="btSetA('${E(k)}','${f}',this.value)" style="max-width:150px">${opts(A[f], g.t)}</select>`;
-          return `<tr><td>${E(g.stage)}</td><td>${E(g.t)}</td><td>${E([...g.students].join('、'))}</td><td>${sel('peer')}</td><td>${sel('promo')}</td><td>${sel('head')}</td></tr>`; }).join('')}</tbody></table></div>`;
+          return `<tr><td>${E(g.stage)}</td><td>${E(g.t)}</td><td>${E(s)}</td><td>${sel('peer')}</td><td>${sel('promo')}</td><td>${sel('head')}</td></tr>`; })).join('')}</tbody></table></div>`;
     }
     const byP = {}; rows.forEach(r => { (byP[r.rater || '（待指定）'] = byP[r.rater || '（待指定）'] || []).push(r); });
     body += `<details style="margin-top:12px"><summary class="small" style="cursor:pointer">逐人檢查任務（可取消個別任務）</summary><div class="table-wrap" style="max-height:420px;overflow:auto;margin-top:8px"><table><thead><tr><th>填答人</th><th>問卷</th><th>對象</th><th>課程階段／課程</th><th>建立</th></tr></thead><tbody>${
