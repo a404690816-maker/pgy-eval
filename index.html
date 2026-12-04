@@ -3245,7 +3245,7 @@ if(me.admin){
   const fa = window.pAdmin;
   window.pAdmin = function(){
     setTimeout(loadLinks, 0); setTimeout(renderDay, 0);
-    return `<div class="card" style="margin-bottom:18px"><div class="card-head"><div><h3>明日上課清單（貼到科部群組）</h3>
+    return (window.__batchCard?window.__batchCard():'')+`<div class="card" style="margin-bottom:18px"><div class="card-head"><div><h3>明日上課清單（貼到科部群組）</h3>
       <div class="xs muted">依網站正式課表即時產生；學員改期經兩關核准後會自動反映在這裡。</div></div>
       <div style="display:flex;gap:8px;align-items:center"><input id="day-pick" type="date" value="${DAY}" onchange="setDay(this.value)" style="width:auto">
       <button class="btn sm ghost" onclick="setDay(dayAdd(1))">明天</button><button class="btn sm coral" onclick="copyDay()">複製訊息</button></div></div>
@@ -3444,6 +3444,207 @@ window.__CFG = { url: 'https://ahsaodrjvojonmvdldfv.supabase.co', key: 'sb_publi
   if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
 
+</script>
+<script>
+/* ============ 建立問卷批次（管理後台）：依課程清單「預訂執行」自動產生本批問卷任務 ============
+   只會「新增」問卷任務（tasks），不讀寫任何已填問卷、滿意度或成績資料。 */
+(function(){
+const BT = window.BT = { send:'', due:'', plan:null, all:null, links:null, assign:{}, off:{}, msg:'', busy:false, pickBatch:'' };
+const API = (fn, args) => window.__API(fn, args);
+const E = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const d8 = s => String(s || '').replace(/\D/g, '').slice(0, 8);
+const slash = s => { const x = d8(s); return x ? `${x.slice(0,4)}/${x.slice(4,6)}/${x.slice(6,8)}` : ''; };
+const dash = s => { const x = d8(s); return x ? `${x.slice(0,4)}-${x.slice(4,6)}-${x.slice(6,8)}` : ''; };
+const plus = (s, n) => { const x = d8(s); const d = new Date(+x.slice(0,4), +x.slice(4,6)-1, +x.slice(6,8)+n); return `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`; };
+const ROSTER = () => (typeof REAL !== 'undefined' && REAL && REAL.roster) || [];
+const P = n => ROSTER().find(p => p.n === n);
+const byPid = id => ROSTER().find(p => p.pid === id);
+const sends = c => !String(c.notify || '').startsWith('不發送');
+const svHas = (c, k) => (c.sv || []).some(s => s.includes(k));
+const SURVEY_NAME = { course:'學員對課程', t2s:'教師對學員', t360:'教師360', mentor:'導師', ep:'平台' };
+const batchOf = send => `${+send.slice(0,4) - 1911}-${send.slice(4,8)}`;   // 115-1215
+const canRate = p => p && p.role === '教師' && (typeof can360Rate === 'function' ? can360Rate(p) : p.rank !== '醫檢師');
+const teamsOf = p => { const x = p && (BT.links || []).find(l => l.pid === p.pid); if(!x || !x.teams_to) return '本人'; const t = byPid(String(x.teams_to).toUpperCase()); return t ? `${t.pid.toLowerCase()}（${t.n}）` : x.teams_to; };
+const keyOf = r => [r.survey, r.pid, r.target, r.stage, r.course || '', r.students || '', r.rater_role].join('｜');
+
+/* ---------- 360 評核者：主管依名單「360 主管評核由」；同儕、晉階在同組內依負擔平均分配 ---------- */
+function least(cands, load){ const c = [...new Set(cands)].filter(Boolean); if(!c.length) return null; c.sort((a,b) => (load[a]||0)-(load[b]||0) || a.localeCompare(b,'zh-Hant')); load[c[0]] = (load[c[0]]||0) + 1; return c[0]; }
+function headFor(me, hload){
+  const hr = String(me.headRater || '');
+  if(/擇一/.test(hr)){ const c = hr.replace(/（.*?）/g,'').replace('擇一','').split(/[、,，\s]+/).filter(n => n && n !== me.n && P(n)); return least(c, hload); }
+  if(hr && hr !== '—') return hr.startsWith('a40469') ? '洪利鳳' : hr;
+  const sup = ROSTER().find(p => p.sup && p.g360 === me.g360 && p.n !== me.n); return sup ? sup.n : '洪利鳳';
+}
+function autoPick(teacher, load, hload){
+  const me = P(teacher); const head = headFor(me, hload);
+  const pool = ROSTER().filter(p => p.role === '教師' && p.g360 === me.g360 && p.n !== me.n && !p.sup && canRate(p) && p.n !== head).map(p => p.n);
+  const peer = least(pool, load);
+  const extra = me.g360 === '教學品保組' && typeof PROMO_EXTRA !== 'undefined' ? PROMO_EXTRA : [];
+  const promo = least(pool.filter(n => P(n).promo).concat(extra).filter(n => n !== peer && n !== head && n !== me.n), load);
+  return { peer, promo, head };
+}
+
+/* ---------- 產生本批任務 ---------- */
+function buildPlan(){
+  const send = BT.send, due = dash(BT.due), batch = batchOf(send);
+  const cs = RC.filter(c => c.student && d8(c.planned) === send && sends(c));
+  const rows = [], g360 = {};
+  cs.forEach(c => {
+    const stu = P(c.student), tch = P(c.teacher), type = c.holistic ? 'holistic' : 'general', per = `${c.stage}｜${c.name}`;
+    if(svHas(c,'學員對課程') && stu) rows.push({ survey:'course', pid:stu.pid, rater:stu.n, rater_role:'PGY 學員', target:c.name, target_dept:c.dept, eval_group:c.dept, period:per, teacher_name:c.teacher, course_type:type, students:'', stage:c.stage, course:c.name });
+    if(svHas(c,'教師對學員') && tch) rows.push({ survey:'t2s', pid:tch.pid, rater:tch.n, rater_role:'臨床教師', target:c.student, target_dept:'PGY 學員', eval_group:c.dept, period:per, teacher_name:'', course_type:type, students:'', stage:c.stage, course:c.name });
+    if(svHas(c,'360') && tch && tch.role === '教師'){ const k = c.stage + '｜' + c.teacher; (g360[k] = g360[k] || { stage:c.stage, t:c.teacher, students:new Set(), holistic:false }); g360[k].students.add(c.student); if(c.holistic) g360[k].holistic = true; }
+  });
+  const load = {}, hload = {};
+  Object.values(g360).sort((a,b) => a.stage.localeCompare(b.stage,'zh-Hant') || a.t.localeCompare(b.t,'zh-Hant')).forEach(g => {
+    const k = g.stage + '｜' + g.t; if(!BT.assign[k]) BT.assign[k] = autoPick(g.t, load, hload);
+    const A = BT.assign[k], me = P(g.t), type = g.holistic ? 'holistic' : 'general';
+    [...g.students].forEach(s => {
+      const base = { survey:'t360', target:g.t, target_dept:me.g360, eval_group:me.g360, period:`${g.stage}（學員：${s}）`, teacher_name:'', course_type:type, students:s, stage:g.stage, course:'' };
+      [['學員', s], ['同儕', A.peer], ['晉階醫檢師', A.promo], ['主管', A.head]].forEach(([role, n]) => { const p = P(n); rows.push({ ...base, rater_role:role, pid:p ? p.pid : '', rater:n || '' }); });
+    });
+  });
+  const have = new Set((BT.all || []).map(keyOf));
+  rows.forEach(r => { r.batch = batch; r.due = due; const p = byPid(r.pid); r.teams = teamsOf(p); r.dup = have.has(keyOf(r)); r.miss = !r.pid; });
+  BT.plan = { send, due, batch, courses:cs, rows, groups:Object.values(g360) };
+}
+function finalRows(){
+  const P0 = BT.plan; let max = 0; const pre = 'B' + P0.send.slice(4,8) + '-';
+  (BT.all || []).forEach(t => { if(String(t.id).startsWith(pre)) max = Math.max(max, +String(t.id).slice(pre.length) || 0); });
+  return P0.rows.filter(r => !r.dup && !r.miss && !BT.off[keyOf(r)]).map(r => { const { dup, miss, ...x } = r; return { ...x, id: pre + String(++max).padStart(3,'0') }; });
+}
+
+/* ---------- 畫面 ---------- */
+const plannedDates = () => [...new Set(RC.filter(c => c.student && c.planned && sends(c)).map(c => d8(c.planned)))].filter(Boolean).sort();
+const batches = () => [...new Set((BT.all || []).map(t => t.batch))].sort();
+window.__batchCard = function(){
+  setTimeout(btAfter, 0);
+  const today = d8(new Date().toISOString().slice(0,10).replace(/-/g,''));
+  const ds = plannedDates(); if(!BT.send) BT.send = ds.find(d => d >= today) || ds[ds.length-1] || today; if(!BT.due) BT.due = plus(BT.send, 7);
+  const P0 = BT.plan;
+  let body = '';
+  if(P0){
+    const rows = P0.rows, live = rows.filter(r => !r.dup && !r.miss && !BT.off[keyOf(r)]);
+    const cnt = k => live.filter(r => r.survey === k).length;
+    const ppl = [...new Set(live.map(r => r.pid))];
+    const stages = [...new Set(P0.courses.map(c => `${c.student}｜${c.stage}`))];
+    body += `<div class="note" style="margin:12px 0">預訂執行 ${slash(P0.send)} 的課程共 <b>${P0.courses.length}</b> 堂（${stages.map(E).join('、') || '—'}）。本批將建立 <b>${live.length}</b> 份任務、<b>${ppl.length}</b> 位填答人：學員對課程 ${cnt('course')}、教師對學員 ${cnt('t2s')}、教師360 ${cnt('t360')}。截止 ${slash(P0.due)}。</div>`;
+    const dups = rows.filter(r => r.dup).length, miss = rows.filter(r => r.miss).length;
+    if(dups) body += `<p class="small" style="color:var(--warn)">有 ${dups} 份已在先前批次發過，這次會自動略過，不會重複發。</p>`;
+    if(miss) body += `<p class="small" style="color:var(--bad)">有 ${miss} 份 360 評核者「待指定」，請在下表選人，否則不會建立。</p>`;
+    if(P0.groups.length){
+      const opts = (cur, me) => { const L = ROSTER().filter(p => canRate(p) && p.n !== me).sort((a,b) => (a.g360 === P(me).g360 ? 0 : 1) - (b.g360 === P(me).g360 ? 0 : 1) || a.n.localeCompare(b.n,'zh-Hant'));
+        return `<option value="">待指定</option>` + L.map(p => `<option ${p.n === cur ? 'selected' : ''}>${E(p.n)}</option>`).join('') + (cur && !L.some(p => p.n === cur) ? `<option selected>${E(cur)}</option>` : ''); };
+      body += `<h4 style="margin:14px 0 6px">教師 360 評核者（依 115 年度規則自動分配，可改）</h4><div class="table-wrap"><table><thead><tr><th>課程階段</th><th>受評教師</th><th>學員</th><th>同儕</th><th>晉階醫檢師</th><th>主管</th></tr></thead><tbody>${
+        P0.groups.map(g => { const k = g.stage + '｜' + g.t, A = BT.assign[k];
+          const sel = f => `<select onchange="btSetA('${E(k)}','${f}',this.value)" style="max-width:150px">${opts(A[f], g.t)}</select>`;
+          return `<tr><td>${E(g.stage)}</td><td>${E(g.t)}</td><td>${E([...g.students].join('、'))}</td><td>${sel('peer')}</td><td>${sel('promo')}</td><td>${sel('head')}</td></tr>`; }).join('')}</tbody></table></div>`;
+    }
+    const byP = {}; rows.forEach(r => { (byP[r.rater || '（待指定）'] = byP[r.rater || '（待指定）'] || []).push(r); });
+    body += `<details style="margin-top:12px"><summary class="small" style="cursor:pointer">逐人檢查任務（可取消個別任務）</summary><div class="table-wrap" style="max-height:420px;overflow:auto;margin-top:8px"><table><thead><tr><th>填答人</th><th>問卷</th><th>對象</th><th>課程階段／課程</th><th>建立</th></tr></thead><tbody>${
+      Object.entries(byP).sort((a,b) => a[0].localeCompare(b[0],'zh-Hant')).map(([n, L]) => L.map((r,i) => `<tr><td>${i ? '' : E(n) + (r.teams !== '本人' ? `<div class="xs muted">通知：${E(r.teams)}</div>` : '')}</td><td>${SURVEY_NAME[r.survey]}${r.survey === 't360' ? '・' + E(r.rater_role) : ''}</td><td>${E(r.target)}</td><td class="small">${E(r.survey === 't360' ? r.period : r.stage + '｜' + r.course)}</td><td>${r.dup ? '<span class="pill">已發過</span>' : r.miss ? '<span class="pill bad">待指定</span>' : `<input type="checkbox" ${BT.off[keyOf(r)] ? '' : 'checked'} onchange="btToggle('${E(keyOf(r))}',this.checked)">`}</td></tr>`).join('')).join('')}</tbody></table></div></details>`;
+    body += `<div class="row" style="margin-top:14px;gap:8px;flex-wrap:wrap"><button class="btn coral" ${live.length && !BT.busy ? '' : 'disabled'} onclick="btCreate()">建立本批 ${E(P0.batch)}（${live.length} 份）</button></div>`;
+  }
+  const bs = batches(); if(!BT.pickBatch && bs.length) BT.pickBatch = bs[bs.length-1];
+  const bstat = b => { const L = (BT.all || []).filter(t => t.batch === b); return `${L.filter(t => t.done).length} / ${L.length} 已完成`; };
+  return `<div class="card" style="margin-bottom:18px"><div class="card-head"><div><h3>建立問卷批次</h3>
+    <div class="xs muted">依課程清單的「預訂執行」與「問卷通知」挑出本批課程，自動產生學員對課程、教師對學員、教師 360 任務。只會新增任務，不會更動已填問卷、滿意度與成績。</div></div></div>
+    <div class="row" style="gap:12px;flex-wrap:wrap;align-items:end">
+      <div class="field"><label for="bt-send">發送日（預訂執行）</label><select id="bt-send" onchange="BT.send=this.value;BT.due=btPlus(this.value,7);BT.plan=null;BT.assign={};BT.off={};render()">${[...new Set(ds.concat(BT.send))].sort().map(d => `<option value="${d}" ${d === BT.send ? 'selected' : ''}>${slash(d)}（${RC.filter(c => c.student && d8(c.planned) === d && sends(c)).length} 堂）</option>`).join('')}</select></div>
+      <div class="field"><label for="bt-due">截止日</label><input id="bt-due" type="date" value="${dash(BT.due)}" onchange="BT.due=this.value.replace(/-/g,'');if(BT.plan){BT.plan.due=this.value;BT.plan.rows.forEach(r=>r.due=this.value)};render()" style="width:auto"></div>
+      <button class="btn" onclick="btPreview()" ${BT.busy ? 'disabled' : ''}>產生預覽</button>
+    </div>${BT.msg ? `<p class="small" style="margin:10px 0 0;font-weight:600">${BT.msg}</p>` : ''}${body}
+    <div style="border-top:1px solid var(--line);margin-top:16px;padding-top:12px">
+      <div class="row" style="gap:8px;flex-wrap:wrap;align-items:end"><div class="field"><label for="bt-pick">已建立的批次</label><select id="bt-pick" onchange="BT.pickBatch=this.value;render()">${bs.map(b => `<option ${b === BT.pickBatch ? 'selected' : ''}>${E(b)}</option>`).join('') || '<option value="">（尚未讀取，請按「產生預覽」或重新整理）</option>'}</select></div>
+        ${BT.pickBatch ? `<span class="small muted" style="align-self:center">${bstat(BT.pickBatch)}</span>
+        <button class="btn sm" onclick="btExcel(false)">下載 Teams 通知 Excel</button><button class="btn sm ghost" onclick="btExcel(true)">下載未完成者（提醒用）Excel</button><button class="btn sm ghost" onclick="btUndo()">撤銷這一批（尚無人作答時）</button>` : ''}</div>
+      <p class="xs muted" style="margin:8px 0 0">Excel 已帶好個人連結與訊息，第一列固定是您自己（測試用）。上傳到 OneDrive 後，用 Power Automate「PGY 問卷通知」流程選這個檔案、資料表「通知清單」發送。檔案含登入連結，請勿外傳。</p></div></div>`;
+};
+window.btPlus = plus;
+async function btAfter(){ if(BT.all || BT._loading) return; BT._loading = true; try{ BT.all = await API('api_admin_tasks', {}); }catch(e){ BT.all = null; } BT._loading = false; if(BT.all && document.getElementById('bt-pick')) render(); }
+window.btPreview = async () => { BT.busy = true; BT.msg = '讀取中…'; render(); try{ BT.all = await API('api_admin_tasks', {}); BT.links = await API('api_admin_links', {}); BT.assign = {}; BT.off = {}; buildPlan(); BT.msg = BT.plan.courses.length ? '' : `預訂執行 ${slash(BT.send)} 沒有要發送的課程。請確認課程清單的「預訂執行」與「問卷通知」。`; }catch(e){ BT.msg = '讀取失敗：' + (e.message || e); } BT.busy = false; render(); };
+window.btSetA = (k, f, v) => { BT.assign[k][f] = v || null; buildPlan(); render(); };
+window.btToggle = (k, on) => { if(on) delete BT.off[k]; else BT.off[k] = true; render(); };
+window.btCreate = async () => {
+  const rows = finalRows(); if(!rows.length) return;
+  if(!confirm(`確定建立 ${BT.plan.batch} 批次共 ${rows.length} 份問卷任務？\n截止日 ${slash(BT.plan.due)}。建立後填答人登入就看得到。`)) return;
+  BT.busy = true; render();
+  try{ const r = await API('api_create_batch', { rows }); BT.all = await API('api_admin_tasks', {}); BT.pickBatch = BT.plan.batch; BT.msg = `已建立 ${r.inserted} 份任務（${BT.plan.batch}）。下一步：按下方「下載 Teams 通知 Excel」。`; BT.plan = null; toast('已建立本批問卷任務'); }
+  catch(e){ BT.msg = '建立失敗：' + (e.message || e); }
+  BT.busy = false; render();
+};
+window.btUndo = async () => {
+  const b = BT.pickBatch; if(!b) return;
+  if(!confirm(`確定撤銷 ${b} 這一批？\n只有在還沒有任何人作答時才能撤銷；已作答的批次系統會拒絕。`)) return;
+  try{ const r = await API('api_delete_batch', { b }); BT.all = await API('api_admin_tasks', {}); BT.pickBatch = ''; BT.msg = `已撤銷 ${b}（刪除 ${r.deleted} 份未作答任務）。`; }catch(e){ BT.msg = '無法撤銷：' + (e.message || e); }
+  render();
+};
+
+/* ---------- Teams 通知 Excel（.xlsx，含「通知清單」資料表） ---------- */
+window.btExcel = async remind => {
+  const b = BT.pickBatch; if(!b) return;
+  try{ if(!BT.all) BT.all = await API('api_admin_tasks', {}); BT.links = await API('api_admin_links', {}); }catch(e){ toast('讀取失敗：' + (e.message || e)); return; }
+  const L = BT.all.filter(t => t.batch === b && (!remind || !t.done));
+  const due = slash((L[0] || {}).due || '');
+  const per = {}; L.forEach(t => { (per[t.pid] = per[t.pid] || []).push(t); });
+  const me = window.__BOOT && __BOOT.me && __BOOT.me.pid;
+  const pids = Object.keys(per).sort((a,b) => (a === me ? -1 : b === me ? 1 : 0) || (byPid(a)||{n:a}).n.localeCompare((byPid(b)||{n:b}).n,'zh-Hant'));
+  if(me && !pids.includes(me)) pids.unshift(me);
+  const link = p => `https://a404690816-maker.github.io/pgy-eval/?t=${p.token}`;
+  const mm = b.split('-')[1] || ''; const tag = `${+mm.slice(0,2)}/${mm.slice(2,4)}`;
+  const head = ['姓名','人事號','收件人','通知對象','份數','問卷內容','截止日','個人連結','訊息'];
+  const rows = pids.map(pid => {
+    const x = (BT.links || []).find(p => p.pid === pid) || {}, T = per[pid] || [];
+    const via = x.teams_to ? (BT.links || []).find(p => p.pid.toUpperCase() === String(x.teams_to).toUpperCase()) : null;
+    const to = (via || x).email || '';
+    const kinds = Object.entries(T.reduce((m,t) => (m[SURVEY_NAME[t.survey]] = (m[SURVEY_NAME[t.survey]]||0) + 1, m), {})).map(([k,v]) => `${k} ${v}`).join('、');
+    const url = x.token ? link(x) : '';
+    const who = via ? `${x.name}（由 ${via.name} 代收）` : x.name;
+    const msg = !T.length ? `（測試用）這是 ${tag} 批次通知的測試訊息，您本批沒有應填問卷。<br><a href="${url}">點此開啟網站</a>`
+      : `${remind ? '提醒您，' : '您好，'}${who}。臨床病理部 PGY 教學評核（${tag} 批次）${remind ? '尚有' : '已開放，您這批要填'} ${T.length} 份問卷${remind ? '未完成' : ''}（${kinds}），請於 ${due} 前完成。<br><a href="${url}">點此開啟您的專屬問卷</a>（僅限本人使用，請勿轉傳）`;
+    return [x.name || pid, pid, to, via ? `${via.name} 代收` : '本人', String(T.length), kinds || '—', due, url, msg];
+  });
+  const info = [['用途'],[`Power Automate 讀「通知清單」資料表，逐列用 Teams 發「訊息」給「收件人」。本檔為 ${b} 批次${remind ? '未完成者提醒' : '通知'}，共 ${rows.length} 列（第一列為您自己，測試用）。`],['步驟'],['1) 上傳到公務帳號 OneDrive 根目錄　2) Power Automate「PGY 問卷通知」→ 列出表格中的列：檔案選本檔、資料表選「通知清單」　3) 最高計數填 1 測試，確認後清空再正式執行。'],['注意'],['本檔含每個人的登入連結，請勿分享或寄出。']];
+  const blob = xlsx([{ name:'通知清單', rows:[head, ...rows], table:'通知清單', widths:[10,10,26,14,6,30,11,40,60] }, { name:'說明', rows:info, widths:[120] }]);
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `PGY_Teams${remind ? '提醒' : '通知'}_${mm}.xlsx`; document.body.appendChild(a); a.click(); a.remove();
+  toast(`已下載 ${rows.length} 列`);
+};
+function crc32(u){ let c = ~0; for(let i = 0; i < u.length; i++){ c ^= u[i]; for(let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xEDB88320 : c >>> 1; } return ~c >>> 0; }
+function zipStore(files){
+  const enc = new TextEncoder(), parts = [], cen = []; let off = 0;
+  files.forEach(f => { const nm = enc.encode(f.name), d = enc.encode(f.text), crc = crc32(d);
+    const h = new DataView(new ArrayBuffer(30)); h.setUint32(0,0x04034b50,true); h.setUint16(4,20,true); h.setUint16(6,0x0800,true); h.setUint16(12,0x21,true); h.setUint32(14,crc,true); h.setUint32(18,d.length,true); h.setUint32(22,d.length,true); h.setUint16(26,nm.length,true);
+    parts.push(new Uint8Array(h.buffer), nm, d);
+    const c = new DataView(new ArrayBuffer(46)); c.setUint32(0,0x02014b50,true); c.setUint16(4,20,true); c.setUint16(6,20,true); c.setUint16(8,0x0800,true); c.setUint16(14,0x21,true); c.setUint32(16,crc,true); c.setUint32(20,d.length,true); c.setUint32(24,d.length,true); c.setUint16(28,nm.length,true); c.setUint32(42,off,true);
+    cen.push(new Uint8Array(c.buffer), nm); off += 30 + nm.length + d.length; });
+  const size = cen.reduce((a,b) => a + b.length, 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0,0x06054b50,true); e.setUint16(8,files.length,true); e.setUint16(10,files.length,true); e.setUint32(12,size,true); e.setUint32(16,off,true);
+  return new Blob([...parts, ...cen, new Uint8Array(e.buffer)], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+function xlsx(sheets){
+  const X = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'');
+  const col = i => { let s = ''; i++; while(i){ const m = (i-1) % 26; s = String.fromCharCode(65+m) + s; i = Math.floor((i-1)/26); } return s; };
+  const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main', rns = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const files = []; let tno = 0;
+  sheets.forEach((sh, si) => {
+    const n = si + 1, w = sh.rows.reduce((m,r) => Math.max(m, r.length), 1);
+    const cols = sh.widths ? `<cols>${sh.widths.map((v,i) => `<col min="${i+1}" max="${i+1}" width="${v}" customWidth="1"/>`).join('')}</cols>` : '';
+    const data = sh.rows.map((r,ri) => `<row r="${ri+1}">${r.map((v,ci) => `<c r="${col(ci)}${ri+1}" t="inlineStr"${ri === 0 && sh.table ? ' s="1"' : ''}><is><t xml:space="preserve">${X(v)}</t></is></c>`).join('')}</row>`).join('');
+    const tp = sh.table ? '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>' : '';
+    files.push({ name:`xl/worksheets/sheet${n}.xml`, text:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="${ns}" xmlns:r="${rns}">${cols}<sheetData>${data}</sheetData>${tp}</worksheet>` });
+    if(sh.table){ tno++; const ref = `A1:${col(w-1)}${Math.max(2, sh.rows.length)}`;
+      files.push({ name:`xl/worksheets/_rels/sheet${n}.xml.rels`, text:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rns}/table" Target="../tables/table${tno}.xml"/></Relationships>` });
+      files.push({ name:`xl/tables/table${tno}.xml`, text:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><table xmlns="${ns}" id="${tno}" name="${X(sh.table)}" displayName="${X(sh.table)}" ref="${ref}" totalsRowShown="0"><autoFilter ref="${ref}"/><tableColumns count="${w}">${sh.rows[0].map((h,i) => `<tableColumn id="${i+1}" name="${X(h)}"/>`).join('')}</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>` }); }
+  });
+  files.push({ name:'xl/workbook.xml', text:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="${ns}" xmlns:r="${rns}"><sheets>${sheets.map((s,i) => `<sheet name="${X(s.name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('')}</sheets></workbook>` });
+  files.push({ name:'xl/_rels/workbook.xml.rels', text:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((s,i) => `<Relationship Id="rId${i+1}" Type="${rns}/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length+1}" Type="${rns}/styles" Target="styles.xml"/></Relationships>` });
+  files.push({ name:'xl/styles.xml', text:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="${ns}"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>` });
+  files.push({ name:'_rels/.rels', text:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rns}/officeDocument" Target="xl/workbook.xml"/></Relationships>` });
+  files.push({ name:'[Content_Types].xml', text:`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${sheets.map((s,i) => `<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}${Array.from({length:tno},(_,i) => `<Override PartName="/xl/tables/table${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`).join('')}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>` });
+  return zipStore(files);
+}
+window.__btTest = { buildPlan, finalRows, xlsx, autoPick };
+})();
 </script>
 </body>
 </html>
